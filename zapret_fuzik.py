@@ -6,6 +6,7 @@
 
 import ctypes
 import hashlib
+import io
 import json
 import os
 import platform
@@ -14,6 +15,7 @@ import re
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,10 +26,10 @@ import urllib.request
 import winreg
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 APP_NAME = "Запрет от Фузика"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 SELF_REPO = "Fuzedev-design/zapret-fuzik"
 SELF_API_LATEST = f"https://api.github.com/repos/{SELF_REPO}/releases/latest"
 SELF_ASSET = "Zapret-ot-Fuzika.exe"
@@ -36,6 +38,7 @@ API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 IPSET_URL = f"https://raw.githubusercontent.com/{REPO}/refs/heads/main/.service/ipset-service.txt"
 TG_API_LATEST = "https://api.github.com/repos/Flowseal/tg-ws-proxy/releases/latest"
 SERVICE = "zapret"
+WINWS_NAMES = ("winws2.exe", "winws.exe")
 SERVICE_KEY = rf"System\CurrentControlSet\Services\{SERVICE}"
 DEFAULT_DIR = r"C:\zapret"
 IPSET_NONE = "203.0.113.113/32"
@@ -48,7 +51,8 @@ USER_FILES = {
     r"lists\list-exclude-user.txt": "domain.example.abc\r\n",
     r"lists\ipset-exclude-user.txt": IPSET_NONE + "\r\n",
 }
-PRESERVE = list(USER_FILES) + [r"utils\game_filter.enabled"]
+PRESERVE = list(USER_FILES) + [r"utils\game_filter.enabled", r"utils\youtube_ws.enabled",
+                               r"utils\check_updates.enabled"]
 
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 
@@ -90,14 +94,20 @@ def tls_context():
         return ssl.create_default_context()
 
 
-def http_get(url, timeout=20):
+def http_get(url, timeout=20, limit=None):
     ctx = tls_context()
 
     def make_req():
         return urllib.request.Request(url, headers={"User-Agent": "ZapretFuzik"})
+
+    def read(response):
+        data = response.read() if limit is None else response.read(limit + 1)
+        if limit is not None and len(data) > limit:
+            raise RuntimeError("Размер загрузки превышает заявленный")
+        return data
     try:
         with urllib.request.urlopen(make_req(), timeout=timeout, context=ctx) as r:
-            return r.read()
+            return read(r)
     except urllib.error.HTTPError:
         raise
     except (urllib.error.URLError, OSError):
@@ -108,7 +118,7 @@ def http_get(url, timeout=20):
     direct = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                          urllib.request.HTTPSHandler(context=ctx))
     with direct.open(make_req(), timeout=timeout) as r:
-        return r.read()
+        return read(r)
 
 
 def version_key(v):
@@ -152,7 +162,6 @@ class Zapret:
         self.bin = self.root / "bin"
         self.lists = self.root / "lists"
         self.utils = self.root / "utils"
-        self.winws = self.bin / "winws.exe"
         self.game_file = self.utils / "game_filter.enabled"
         self.updates_flag = self.utils / "check_updates.enabled"
         self.ipset = self.lists / "ipset-all.txt"
@@ -160,7 +169,14 @@ class Zapret:
 
     @staticmethod
     def is_installed(root):
-        return root and (Path(root) / "bin" / "winws.exe").exists() and (Path(root) / "service.bat").exists()
+        return root and (Path(root) / "service.bat").is_file() and any(
+            (Path(root) / "bin" / name).is_file() for name in WINWS_NAMES
+        )
+
+    @property
+    def winws(self):
+        return next((self.bin / name for name in WINWS_NAMES if (self.bin / name).is_file()),
+                    self.bin / "winws.exe")
 
     def version(self):
         try:
@@ -181,8 +197,9 @@ class Zapret:
 
     def strategy_args(self, name):
         cmd, capture = "", False
+        marker = self.winws.name + '"'
         for line in (self.root / f"{name}.bat").read_text("utf-8", "replace").splitlines():
-            if not capture and "winws.exe" in line:
+            if not capture and marker in line:
                 capture = True
             if not capture:
                 continue
@@ -192,7 +209,6 @@ class Zapret:
             else:
                 cmd += t
                 break
-        marker = 'winws.exe"'
         i = cmd.find(marker)
         if i < 0:
             raise RuntimeError(f"Не удалось прочитать параметры из {name}.bat")
@@ -203,16 +219,31 @@ class Zapret:
         udp = gf["udp"] if gf["mode"] in ("all", "udp") else "12"
 
         a = re.sub(r"\^(.)", r"\1", a)  # экранирование cmd: ^! -> !
-        for k, v in {"%BIN%": f"{self.bin}\\", "%LISTS%": f"{self.lists}\\", "%~dp0": f"{self.root}\\",
-                     "%GameFilterTCP%": tcp, "%GameFilterUDP%": udp, "%GameFilter%": tcp}.items():
+        variables = {"%BIN%": f"{self.bin}\\", "%LISTS%": f"{self.lists}\\", "%~dp0": f"{self.root}\\",
+                     "%LUA%": f"{self.root / 'lua'}\\",
+                     "%GameFilterTCP%": tcp, "%GameFilterUDP%": udp, "%GameFilter%": tcp}
+        if "%YoutubeWSOptions%" in a or "%YoutubeWSProfile%" in a:
+            result = subprocess.run(
+                [str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"),
+                 "/d", "/c", r'call .\service.bat load_youtube_ws & set YoutubeWS'],
+                cwd=self.root, capture_output=True, creationflags=NO_WINDOW,
+                timeout=15,
+            )
+            youtube = dict(line.split("=", 1) for line in
+                           result.stdout.decode("utf-8", "replace").splitlines() if "=" in line)
+            for key in ("YoutubeWSOptions", "YoutubeWSProfile"):
+                variables[f"%{key}%"] = youtube.get(key, "").replace("..\\lua\\", variables["%LUA%"])
+        for k, v in variables.items():
             a = a.replace(k, v)
         return a
 
     # Процесс и служба
     @staticmethod
     def winws_running():
-        out = run(["tasklist", "/FI", "IMAGENAME eq winws.exe", "/NH"]).stdout.decode("cp866", "replace")
-        return "winws.exe" in out.lower()
+        return any(
+            name in run(["tasklist", "/FI", f"IMAGENAME eq {name}", "/NH"]).stdout.decode("cp866", "replace").lower()
+            for name in WINWS_NAMES
+        )
 
     @staticmethod
     def service_state():
@@ -233,7 +264,7 @@ class Zapret:
 
     @staticmethod
     def stop_winws():
-        run(["taskkill", "/IM", "winws.exe", "/F"])
+        run(["taskkill", "/IM", WINWS_NAMES[0], "/IM", WINWS_NAMES[1], "/F"])
         time.sleep(0.3)
 
     @staticmethod
@@ -249,7 +280,7 @@ class Zapret:
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1)
         if not self.winws_running():
-            raise RuntimeError("winws.exe завершился сразу после запуска. Попробуйте другую стратегию.")
+            raise RuntimeError(f"{self.winws.name} завершился сразу после запуска. Попробуйте другую стратегию.")
 
     def install_service(self, name):
         self.remove_service(keep_driver=True)
@@ -569,8 +600,11 @@ def install_self_update(release, exe, log):
     asset = next((a for a in release.get("assets", []) if a["name"] == SELF_ASSET), None)
     if not asset:
         raise RuntimeError(f"В релизе {release.get('tag_name')} нет файла {SELF_ASSET}")
+    url = f"https://github.com/{SELF_REPO}/releases/download/{release['tag_name']}/{SELF_ASSET}"
+    if asset["browser_download_url"] != url or not 0 < asset["size"] <= 100 * 1024**2:
+        raise RuntimeError("Некорректный адрес или размер обновления программы")
     log(f"Скачиваю {APP_NAME} {release['tag_name']} ({asset['size'] // (1024 * 1024)} МБ)...")
-    data = http_get(asset["browser_download_url"], timeout=300)
+    data = http_get(url, timeout=300, limit=asset["size"])
     if len(data) != asset["size"]:
         raise RuntimeError("Размер файла не совпадает, загрузка повреждена")
     digest = asset.get("digest") or ""
@@ -591,13 +625,31 @@ def install_self_update(release, exe, log):
     return exe
 
 
-def download_and_install(root, release, log):
+def replace_package_file(source, dest):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as handle:
+        staged = Path(handle.name)
+    try:
+        shutil.copy2(source, staged)
+        os.replace(staged, dest)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def download_and_install(root, release, log, *, automatic=False):
     """Ставит или обновляет zapret в папке root. Пользовательские списки и настройки сохраняются."""
-    asset = next((a for a in release.get("assets", []) if a["name"].lower().endswith(".zip")), None)
+    tag = release["tag_name"]
+    if not re.fullmatch(r"v?\d+(?:\.\d+)+(?:-[a-zA-Z0-9.-]+)?", tag):
+        raise RuntimeError("Некорректный номер релиза zapret")
+    name = f"zapret-discord-youtube-{tag}.zip"
+    asset = next((a for a in release.get("assets", []) if a["name"] == name), None)
     if not asset:
         raise RuntimeError("В релизе нет zip-архива")
+    url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
+    if asset["browser_download_url"] != url or not 0 < asset["size"] <= 100 * 1024**2:
+        raise RuntimeError("Некорректный адрес или размер архива релиза")
 
-    root = Path(root)
+    root = Path(os.path.abspath(root))
     root.mkdir(parents=True, exist_ok=True)
     z = Zapret(root)
     existed = Zapret.is_installed(root)
@@ -605,59 +657,128 @@ def download_and_install(root, release, log):
     with tempfile.TemporaryDirectory(prefix="zapret-fuzik-") as tmp:
         tmp = Path(tmp)
         log(f"Скачиваю {asset['name']} ({asset['size'] // 1024} КБ)...")
-        data = http_get(asset["browser_download_url"], timeout=120)
+        data = http_get(url, timeout=120, limit=asset["size"])
         if len(data) != asset["size"]:
             raise RuntimeError("Размер архива не совпадает, загрузка повреждена")
-        zip_path = tmp / "release.zip"
-        zip_path.write_bytes(data)
-
+        digest = asset.get("digest") or ""
+        if automatic and not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise RuntimeError("Автоматическое обновление требует SHA-256 из метаданных GitHub")
+        if digest.startswith("sha256:") and hashlib.sha256(data).hexdigest() != digest.split(":", 1)[1]:
+            raise RuntimeError(f"Контрольная сумма архива {asset['name']} не совпадает")
         out = tmp / "x"
-        with zipfile.ZipFile(zip_path) as zf:
-            for m in zf.namelist():
-                if not (out / m).resolve().is_relative_to(out.resolve()):
-                    raise RuntimeError(f"Подозрительный путь в архиве: {m}")
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            if sum(item.file_size for item in zf.infolist()) > 256 * 1024**2:
+                raise RuntimeError("Распакованный архив превышает 256 МБ")
+            seen = set()
+            for item in zf.infolist():
+                member = PureWindowsPath(item.filename)
+                parts = item.filename.rstrip("/").split("/")
+                key = member.as_posix().casefold()
+                if (member.anchor or "\\" in item.filename or key in seen
+                    or stat.S_ISLNK(item.external_attr >> 16)
+                    or any(not part or part.endswith((".", " ")) or ":" in part
+                           or PureWindowsPath(part).is_reserved() for part in parts)):
+                    raise RuntimeError(f"Недопустимый путь в архиве: {item.filename}")
+                seen.add(key)
+            members = set(zf.namelist())
+            packages = [
+                (Path(name).parent, engine) for name in sorted(members)
+                if Path(name).name == "service.bat"
+                for engine in WINWS_NAMES
+                if (Path(name).parent / "bin" / engine).as_posix() in members
+            ]
+            if len(packages) != 1:
+                raise RuntimeError(
+                    f"В архиве {asset['name']} должен быть один комплект service.bat и winws или winws2"
+                )
             zf.extractall(out)
-        svc = next(out.rglob("service.bat"), None)
-        if not svc or not (svc.parent / "bin" / "winws.exe").exists():
-            raise RuntimeError("Архив имеет неожиданную структуру")
-        src = svc.parent
+        package_dir, engine = packages[0]
+        src = out / package_dir
+        for required in ("service.bat", f"bin/{engine}"):
+            if not (src / required).is_file():
+                raise RuntimeError(
+                    f"Файл {required} есть в архиве, но недоступен после распаковки. "
+                    "Проверьте журнал защиты Windows или другого антивируса."
+                )
+        incoming = Zapret(src)
+        if incoming.version() != tag.lstrip("v") or not incoming.strategies():
+            raise RuntimeError("Архив не соответствует версии релиза или не содержит стратегий")
+
+        protected = {Path(rel) for rel in PRESERVE}
+        files = {f.relative_to(src): f for f in src.rglob("*") if f.is_file()}
+        changes = {}
+        for rel, source in files.items():
+            dest = root / rel
+            if rel in protected and (dest.exists() or rel == Path("utils/check_updates.enabled")):
+                continue
+            changes[rel] = source
+        if existed:
+            for dest in root.glob("general*.bat"):
+                if dest.relative_to(root) not in files:
+                    changes[dest.relative_to(root)] = None
+        for obsolete in WINWS_NAMES:
+            if obsolete != engine:
+                changes[Path("bin") / obsolete] = None
+
+        # Check every destination before reading or writing files as administrator.
+        rollback_paths = changes.keys() | protected | {Path("lists/ipset-all.txt"), Path("lists/ipset-all.txt.backup")}
+        for rel in rollback_paths:
+            for dest in (root / rel, *(root / rel).parents):
+                try:
+                    info = dest.lstat()
+                except FileNotFoundError:
+                    continue
+                if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise RuntimeError(f"Обновление через ссылку Windows запрещено: {dest}")
+
+        changes = {
+            rel: source for rel, source in changes.items()
+            if not (source and (root / rel).is_file() and file_hash(root / rel) == file_hash(source))
+        }
+        backup = tmp / "backup"
+        for rel in rollback_paths:
+            dest = root / rel
+            if dest.exists():
+                saved = backup / rel
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dest, saved)
 
         svc_strategy = was_running = ipset_mode = None
-        saved = {}
         if existed:
             ipset_mode = z.ipset_mode()
             svc_strategy = z.service_strategy() if z.service_state() else None
             was_running = z.winws_running() and not svc_strategy
-            for rel in PRESERVE:
-                p = root / rel
-                if p.exists():
-                    saved[rel] = p.read_bytes()
             log("Останавливаю обход...")
             if svc_strategy:
                 run(["sc", "stop", SERVICE])
             z.stop_winws()
             run(["sc", "stop", "WinDivert"])
-            for p in root.glob("general*.bat"):
-                p.unlink()
-
-        changed = 0
-        for f in src.rglob("*"):
-            if not f.is_file():
-                continue
-            dest = root / f.relative_to(src)
-            if dest.exists() and file_hash(dest) == file_hash(f):
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(f, dest)
-            changed += 1
-        log(f"Обновлено файлов: {changed}")
-
-    for rel, content in saved.items():
-        (root / rel).write_bytes(content)
-    z.ensure_user_files()
-    if ipset_mode:
-        # В релизе полный список IP лежит в .backup — возвращаем режим пользователя
-        z.set_ipset_mode(ipset_mode)
+        touched = []
+        try:
+            for rel, source in changes.items():
+                dest = root / rel
+                if source is None:
+                    dest.unlink(missing_ok=True)
+                else:
+                    replace_package_file(source, dest)
+                touched.append(rel)
+            touched.extend(protected)
+            z.ensure_user_files()
+            if ipset_mode:
+                touched.extend((Path("lists/ipset-all.txt"), Path("lists/ipset-all.txt.backup")))
+                z.set_ipset_mode(ipset_mode)
+        except Exception:
+            for rel in dict.fromkeys(reversed(touched)):
+                saved = backup / rel
+                dest = root / rel
+                if saved.is_file():
+                    replace_package_file(saved, dest)
+                else:
+                    dest.unlink(missing_ok=True)
+            if svc_strategy:
+                run(["sc", "start", SERVICE])
+            raise
+        log(f"Обновлено файлов: {len(changes)}")
 
     return svc_strategy, was_running
 

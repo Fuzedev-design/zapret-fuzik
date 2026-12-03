@@ -65,6 +65,8 @@ class App(tk.Tk):
         self.z = self.tg = None
         self.busy = False
         self.pending_release = self.pending_tg = self.pending_self = None
+        self.update_timer = None
+        self.auto_update_attempt = None
         self.events = queue.Queue()
         self.controls = []
         self.polling = False
@@ -209,7 +211,7 @@ class App(tk.Tk):
         if not d:
             return
         if not Zapret.is_installed(d):
-            messagebox.showerror(APP_NAME, "В этой папке нет zapret (не найдены service.bat и bin\\winws.exe).",
+            messagebox.showerror(APP_NAME, "В этой папке нет комплекта zapret с service.bat и winws.exe или winws2.exe.",
                                  parent=self)
             return
         self.cfg["install_dir"] = str(Path(d))
@@ -255,6 +257,9 @@ class App(tk.Tk):
         self.tg = TgProxy(root)
         self.z.ensure_user_files()
         self.show_main()
+        if self.update_timer is not None:
+            self.after_cancel(self.update_timer)
+        self.update_timer = self.after(30 * 60 * 1000, self.periodic_updates)
         if self.z.updates_flag.exists():
             self.check_updates(silent=True)
 
@@ -590,8 +595,8 @@ class App(tk.Tk):
         card = Card(p, "Программа")
         card.pack(fill="x", pady=(px(14), 0))
         self.var_updates = tk.BooleanVar()
-        self.tgl_updates = setting_row(card.inner, "Проверять обновления при открытии",
-                                       "Программа, zapret и TG WS Proxy с GitHub",
+        self.tgl_updates = setting_row(card.inner, "Автообновление zapret и стратегий",
+                                       "Проверка при запуске и каждые 30 минут",
                                        lambda r: Toggle(r, self.var_updates, self.on_updates_toggle), first=True)
         self.btn_change_dir = setting_row(card.inner, "Папка zapret", str(self.z.root),
                                           lambda r: Button(r, "Сменить", lambda: self.show_setup(can_cancel=True),
@@ -867,6 +872,11 @@ class App(tk.Tk):
         self.write_log("Прокси Telegram: автозапуск " + ("включён" if self.var_tg_auto.get() else "выключен"))
 
     # --- Обновления ---
+    def periodic_updates(self):
+        self.update_timer = self.after(30 * 60 * 1000, self.periodic_updates)
+        if self.z and not self.busy and self.z.updates_flag.exists():
+            self.check_updates(silent=True)
+
     def has_updates(self):
         return bool(self.pending_release or self.pending_tg or self.pending_self)
 
@@ -888,7 +898,7 @@ class App(tk.Tk):
                 return None
 
         def job():
-            rel = latest_release()
+            rel = optional(latest_release) if silent else latest_release()
             tg_rel = optional(latest_tg_release) if tg_local else None
             self_rel = optional(latest_self_release)
             return rel, tg_rel, self_rel
@@ -896,10 +906,15 @@ class App(tk.Tk):
         def done(result):
             rel, tg_rel, self_rel = result
             self.checked = True
-            self.pending_release = rel if is_newer(rel["tag_name"], local) else None
+            self.pending_release = rel if rel and is_newer(rel["tag_name"], local) else None
             self.pending_tg = tg_rel if tg_rel and is_newer(tg_rel["tag_name"], tg_local) else None
             self.pending_self = self_rel if self_rel and is_newer(self_rel["tag_name"], APP_VERSION) else None
             self.update_versions()
+            if silent:
+                if self.pending_release and self.auto_update_attempt != rel["tag_name"]:
+                    self.auto_update_attempt = rel["tag_name"]
+                    self.do_update(automatic=True)
+                return
             news = []
             if self.pending_self:
                 news.append(f"• {APP_NAME} {self_rel['tag_name'].lstrip('v')} (у вас {APP_VERSION})")
@@ -919,15 +934,17 @@ class App(tk.Tk):
 
         self.task("Проверка обновлений", job, done)
 
-    def do_update(self):
+    def do_update(self, automatic=False):
         rel, tg_rel, self_rel = self.pending_release, self.pending_tg, self.pending_self
+        if automatic:
+            tg_rel = self_rel = None
         if not (rel or tg_rel or self_rel):
             return
         exe = current_exe()
 
         def job():
             if rel:
-                svc_strategy, was_running = download_and_install(self.z.root, rel, self.log)
+                svc_strategy, was_running = download_and_install(self.z.root, rel, self.log, automatic=automatic)
                 items = self.z.strategies()
                 if svc_strategy:
                     s = svc_strategy if svc_strategy in items else "general"
@@ -945,7 +962,9 @@ class App(tk.Tk):
             return None
 
         def done(new_exe):
-            self.pending_release = self.pending_tg = self.pending_self = None
+            self.pending_release = None
+            if not automatic:
+                self.pending_tg = self.pending_self = None
             self.fill_strategies()
             self.update_versions()
             if new_exe:
