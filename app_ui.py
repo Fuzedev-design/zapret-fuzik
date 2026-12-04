@@ -894,11 +894,12 @@ class App(tk.Tk):
         def optional(fetch):
             try:
                 return fetch()
-            except Exception:  # noqa: BLE001 — сбой одной проверки не мешает остальным
+            except Exception as exc:
+                self.log(f"Ошибка проверки обновлений: {exc}")
                 return None
 
         def job():
-            rel = optional(latest_release) if silent else latest_release()
+            rel = optional(latest_release)
             tg_rel = optional(latest_tg_release) if tg_local else None
             self_rel = optional(latest_self_release)
             return rel, tg_rel, self_rel
@@ -929,7 +930,7 @@ class App(tk.Tk):
                                        "\n\nОбновить сейчас? Ваши списки, настройки и подключение "
                                        "Telegram сохранятся." + extra, parent=self):
                     self.after(10, self.do_update)
-            elif not silent:
+            elif rel:
                 self.write_log("У вас последние версии")
 
         self.task("Проверка обновлений", job, done)
@@ -942,40 +943,60 @@ class App(tk.Tk):
             return
         exe = current_exe()
 
+        def update_zapret():
+            svc_strategy, was_running = download_and_install(self.z.root, rel, self.log, automatic=automatic)
+            items = self.z.strategies()
+            if svc_strategy:
+                s = svc_strategy if svc_strategy in items else "general"
+                self.z.install_service(s)
+                self.log(f"Автозапуск переустановлен: {s}")
+            elif was_running:
+                s = self.cfg.get("last_strategy", "general")
+                self.z.start(s if s in items else "general")
+                self.log("Обход перезапущен")
         def job():
-            if rel:
-                svc_strategy, was_running = download_and_install(self.z.root, rel, self.log, automatic=automatic)
-                items = self.z.strategies()
-                if svc_strategy:
-                    s = svc_strategy if svc_strategy in items else "general"
-                    self.z.install_service(s)
-                    self.log(f"Автозапуск переустановлен: {s}")
-                elif was_running:
-                    s = self.cfg.get("last_strategy", "general")
-                    self.z.start(s if s in items else "general")
-                    self.log("Обход перезапущен")
-            if tg_rel:
-                self.tg.install(tg_rel, self.log)
-            # саму программу обновляем последней: после неё нужен перезапуск
-            if self_rel and exe:
-                return install_self_update(self_rel, exe, self.log)
-            return None
+            completed = set()
+            failures = []
+            new_exe = None
+            for label, release, install in (
+                ("zapret", rel, update_zapret),
+                ("TG WS Proxy", tg_rel, lambda: self.tg.install(tg_rel, self.log)),
+                (APP_NAME, self_rel, lambda: install_self_update(self_rel, exe, self.log) if exe else None),
+            ):
+                if release is None:
+                    continue
+                try:
+                    result = install()
+                    if label == APP_NAME:
+                        new_exe = result
+                    completed.add(label)
+                except Exception as exc:
+                    failures.append(f"{label}: {exc}")
+                    self.log(failures[-1])
+            return new_exe, completed, failures
 
-        def done(new_exe):
-            self.pending_release = None
-            if not automatic:
-                self.pending_tg = self.pending_self = None
+        def done(result):
+            new_exe, completed, failures = result
+            if "zapret" in completed:
+                self.pending_release = None
+            if "TG WS Proxy" in completed:
+                self.pending_tg = None
+            if APP_NAME in completed:
+                self.pending_self = None
             self.fill_strategies()
             self.update_versions()
+            if failures and not automatic:
+                messagebox.showwarning("Обновление", "\n".join(failures), parent=self)
             if new_exe:
                 messagebox.showinfo(APP_NAME, f"{APP_NAME} обновлён до {self_rel['tag_name'].lstrip('v')}. "
                                               "Сейчас программа перезапустится.", parent=self)
                 subprocess.Popen([str(new_exe)], cwd=str(new_exe.parent))
                 self.destroy()
                 return
-            if self_rel and not exe:
+            if APP_NAME in completed and not exe:
                 # запуск из исходников — подменять нечего, открываем страницу релиза
                 os.startfile(self_rel["html_url"])
-            self.write_log("Обновление завершено")
+            if not failures:
+                self.write_log("Обновление завершено")
 
         self.task("Обновление", job, done)

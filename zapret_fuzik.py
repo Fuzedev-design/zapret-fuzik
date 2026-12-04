@@ -29,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PureWindowsPath
 
 APP_NAME = "Запрет от Фузика"
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.1.3"
 SELF_REPO = "Fuzedev-design/zapret-fuzik"
 SELF_API_LATEST = f"https://api.github.com/repos/{SELF_REPO}/releases/latest"
 SELF_ASSET = "Zapret-ot-Fuzika.exe"
